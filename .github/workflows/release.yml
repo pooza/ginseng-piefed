@@ -27,7 +27,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: pooza/ginseng-style/.github/actions/release-tag@127c2854e76811eeec41e21c7bf262b4a527d2b7 # v1.1.15
+      - uses: pooza/ginseng-style/.github/actions/release-tag@19506d0db19443974867f03849b6be1fcadf9c9e # v1.1.16
         with:
           mode: manual
           # ⚠⚠ 既定は無い。**このリポジトリが配る中身**を列挙する。
