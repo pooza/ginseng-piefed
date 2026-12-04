@@ -9,5 +9,5 @@ group :development, :test do
   # ⚠ rubocop 本体とプラグインはこの gem が依存として持つ。設定の正本も同じ場所。
   # ⚠⚠ タグではなく SHA で固定する（pooza/ginseng-style#75）。タグは付け替えられる。
   gem 'ginseng-style', github: 'pooza/ginseng-style',
-    ref: '127c2854e76811eeec41e21c7bf262b4a527d2b7', require: false # v1.1.15
+    ref: '19506d0db19443974867f03849b6be1fcadf9c9e', require: false # v1.1.16
 end
