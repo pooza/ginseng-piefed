@@ -8,6 +8,9 @@ module Ginseng
       JWT_PATTERN = /\A[A-Za-z0-9_.-]+\z/
       API_VERSION_PATTERN = /\A[A-Za-z0-9_-][A-Za-z0-9_.-]*\z/
 
+      # `login` で PieFed が資格情報を拒んだとみなす状態 (#40)。⚠ 許す側を並べる（`login_error`）。
+      CREDENTIAL_STATUSES = [400, 401, 403, 422].freeze
+
       def initialize(params = {})
         @params = params.deep_symbolize_keys
         @logger = logger_class.new
@@ -87,7 +90,9 @@ module Ginseng
         return if @jwt
         @login_mutex.synchronize do
           return if @jwt
-          raise @login_error if @login_error
+          # ⚠ `cause: nil`。覚えた例外を呼び出し側の `rescue` の中で上げ直すと、無関係な例外が
+          # `cause` に付いて残る（0.8.0 のリリース前レビュー）。
+          raise @login_error, cause: nil if @login_error
           attempt_login
         end
       rescue => e
@@ -145,23 +150,26 @@ module Ginseng
 
       private
 
-      # ⚠ ロックの中で呼ぶ。⚠ `Thread#kill` や `Timeout` で中断された試行は `rescue` を通らないので
-      # 失敗として覚えない（次の呼び出しはログインし直す）。
       # `login` の失敗を、利用側が状態コードで見分けられる形にする (#40)。
       #
-      # - PieFed が 4xx で拒んだ（資格情報の誤り）→ `AuthError`（403）。⚠ `source_class` に元のクラスが残る
-      # - ⚠ 408 / 429 は資格情報の誤りではない（待てば通る）ので `GatewayError` のまま
-      # - それ以外の `GatewayError`（5xx・タイムアウト・3xx・JWT の無い応答）→ そのまま（502）
-      # - ⚠ `ConfigError`（`api_version` の形。0.7.0 のリリース前レビュー）など、ほかの `Ginseng::Error` もそのまま
+      # - PieFed が `CREDENTIAL_STATUSES` の状態で拒んだ（資格情報の誤り）→ `AuthError`（403）。
+      #   `source_class` に元のクラスが残る。⚠ 上流の状態コードは message（`Bad response 401`）にだけ残る
+      # - それ以外の `GatewayError`（5xx・3xx・404・408 / 425 / 429・タイムアウト・JWT の無い応答）→ そのまま（502）
+      # - `ConfigError`（`api_version` の形）など、ほかの `Ginseng::Error` もそのまま
       # - ⚠⚠ **こちらの不具合（`NoMethodError` など）も包まない。** 403 に化けると、誰も気づかない
+      #
+      # 🔴 **4xx を丸ごと包まない（0.8.0 のリリース前レビュー）。** 404（口が無い・`api_version` の誤り）や
+      # 425（core が再送する一時的な失敗）まで 403 になり、利用側では「権限が無い」として Sentry に届かなかった。
+      # 🔴 **応答を持つものだけ見る。** `source_status` は応答が無いと message の末尾の 3 桁を読むので、
+      # `... port 443` のような文言の失敗が 4xx に見えうる。
       def login_error(error)
-        return error unless error.is_a?(Ginseng::GatewayError)
-        status = error.source_status
-        return error unless (400..499).cover?(status)
-        return error if [408, 429].include?(status)
+        return error unless error.is_a?(Ginseng::GatewayError) && error.response
+        return error unless CREDENTIAL_STATUSES.include?(error.source_status)
         return Ginseng::AuthError.create(error)
       end
 
+      # ⚠ ロックの中で呼ぶ。⚠ `Thread#kill` や `Timeout` で中断された試行は `rescue` を通らないので
+      # 失敗として覚えない（次の呼び出しはログインし直す）。
       def attempt_login
         response = http.post("/api/#{api_version}/user/login", {
           body: {username:, password:},
@@ -183,14 +191,15 @@ module Ginseng
       # Net::HTTP に拒まれ、**その例外の文言に値がそのまま載っていた**（ログのマスクも外れる）。
       # 🔴 **壊れた JSON の本文を例外に載せない。** `parsed_response` は読んだ時点で解析し、
       # `JSON::ParserError` のメッセージは入力をそのまま含む（実測: `{"jwt": "…", broken` で
-      # JWT ごと載った）。
+      # JWT ごと載った）。⚠⚠ **`cause` にも載せない。** `rescue` の中で上げると `JSON::ParserError` が
+      # `cause` に付き、Sentry は `cause` の message まで送る（0.8.0 のリリース前レビュー）。
       def extract_jwt(response)
         data = response.respond_to?(:parsed_response) ? response.parsed_response : response
         jwt = data['jwt'] if data.is_a?(Hash)
         return jwt if jwt.is_a?(String) && jwt.match?(JWT_PATTERN)
-        raise Ginseng::GatewayError, 'login: no jwt in the response'
+        raise Ginseng::GatewayError, 'login: no jwt in the response', cause: nil
       rescue JSON::ParserError
-        raise Ginseng::GatewayError, 'login: unreadable response'
+        raise Ginseng::GatewayError, 'login: unreadable response', cause: nil
       end
 
       # クリップしてよいか。
@@ -272,7 +281,8 @@ module Ginseng
       #
       # 🔴 **userinfo（`https://u:p@host/…`）は外す (#31)。** URL は投稿の `url` と本文の `via:` に
       # 載って PieFed で公開される。⚠ 外すのは返す側の複製で、渡されたオブジェクトは変えない
-      # （`clone` なのでサブクラスと、その上書きは保たれる）。
+      # ⚠ `dup` ではなく `clone`。クラスはどちらでも保たれるが、`dup`（Addressable は作り直す）は
+      # ivar（取得済みの投稿のメモ）と特異メソッドの上書きを落とす。
       def create_status_uri(src)
         return without_userinfo(src) if status_uri?(src) && src.valid?
         dest = Ginseng::Fediverse::TootURI.parse(src.to_s)
