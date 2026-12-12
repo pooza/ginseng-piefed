@@ -82,7 +82,7 @@ module Ginseng
           paths.push(path)
           raise Ginseng::GatewayError, 'stop'
         end
-        assert_raises(Ginseng::AuthError, Ginseng::GatewayError) {service.login}
+        assert_raises(Ginseng::GatewayError) {service.login}
 
         assert_equal(['/api/v9/user/login'], paths)
       end
@@ -128,9 +128,49 @@ module Ginseng
           results = Array.new(4) {Thread.new {login_result(service)}}.map(&:value)
 
           assert_equal(1, calls.size)
-          assert(results.all?(Ginseng::AuthError))
+          assert(results.all?(Ginseng::GatewayError))
           assert_nil(service.instance_variable_get(:@jwt))
         end
+      end
+
+      # 🔴 **失敗を何でも `AuthError`（403）に包まない (#40)。** 包むのは PieFed が 4xx で拒んだ
+      # ときだけ。⚠ 期待値は literal（どの状態がどちらへ行くか）。
+      def test_login_errors_keep_their_kind
+        {
+          'Bad response 400' => Ginseng::AuthError,
+          'Bad response 401' => Ginseng::AuthError,
+          'Bad response 403' => Ginseng::AuthError,
+          'Bad response 404' => Ginseng::AuthError,
+          'Bad response 408' => Ginseng::GatewayError,
+          'Bad response 429' => Ginseng::GatewayError,
+          'Bad response 302' => Ginseng::GatewayError,
+          'Bad response 500' => Ginseng::GatewayError,
+          'Bad response 503' => Ginseng::GatewayError,
+          'Net::OpenTimeout' => Ginseng::GatewayError,
+        }.each do |message, expected|
+          service, = stub_login(proc {raise Ginseng::GatewayError, message})
+          error = login_result(service)
+
+          assert_instance_of(expected, error, message)
+          assert_equal(message, error.message)
+        end
+      end
+
+      # ⚠ 包んだときは元のクラスが `source_class` に残る（ログで辿れる）。
+      def test_rejected_login_keeps_the_source_class
+        service, = stub_login(proc {raise Ginseng::GatewayError, 'Bad response 401'})
+        error = login_result(service)
+
+        assert_instance_of(Ginseng::AuthError, error)
+        assert_equal('Ginseng::GatewayError', error.source_class)
+        assert_equal(403, error.status)
+      end
+
+      # ⚠⚠ **こちらの不具合は包まない (#40)。** 403 に化けると、誰も気づかない。
+      def test_login_does_not_wrap_bugs
+        service, = stub_login(proc {nil.gsub})
+
+        assert_instance_of(NoMethodError, login_result(service))
       end
 
       # 🔴 **失敗したら、このインスタンスではログインし直さない (#39)。** 利用側はエントリごとに
@@ -154,7 +194,7 @@ module Ginseng
         results = threads.flat_map(&:value)
 
         assert_equal(12, results.size)
-        assert(results.all?(Ginseng::AuthError))
+        assert(results.all?(Ginseng::GatewayError))
         assert_equal(1, calls.size)
       end
 
@@ -166,7 +206,7 @@ module Ginseng
         response = HTTParty::Response.new(request, Net::HTTPOK.new('1.1', '200', 'OK'), -> {body}, body:)
         service, = stub_login(proc {response})
 
-        assert_kind_of(Ginseng::AuthError, login_result(service))
+        assert_instance_of(Ginseng::GatewayError, login_result(service))
         assert_nil(service.instance_variable_get(:@jwt))
       end
 
@@ -180,7 +220,7 @@ module Ginseng
         service, = stub_login(proc {response})
         error = login_result(service)
 
-        assert_kind_of(Ginseng::AuthError, error)
+        assert_instance_of(Ginseng::GatewayError, error)
         refute_includes(error.message, 'JWT-SECRET')
       end
 
@@ -261,6 +301,73 @@ module Ginseng
         assert_equal('https://mstdn.example.com/@a/1', posted.first.last[:body][:url])
       end
 
+      # 🔴 **空のタイトルで投稿しない (#31)。** 本文の無い Misskey ノートは要約が `''`。
+      # 要約が空白だけのときも同じ。⚠ 代わりに投稿の URL を使う。
+      def test_clip_falls_back_to_the_status_url
+        ['', " \n\t"].each do |subject|
+          service, posted = clip_service
+          status = stub_status('https://misskey.example.com/notes/9abc', subject:)
+          service.define_singleton_method(:create_status_uri) {|_src| status}
+
+          service.clip(url: 'https://misskey.example.com/notes/9abc')
+
+          assert_equal('https://misskey.example.com/notes/9abc', posted.last.last[:body][:title])
+        end
+      end
+
+      # ⚠ `name` があれば要約を訊かない（従来どおり）。前後の空白は落とす。
+      def test_clip_prefers_name
+        service, posted = clip_service
+        status = stub_status('https://mstdn.example.com/@a/1', subject: '件名')
+        status.define_singleton_method(:subject) {raise 'must not be asked'}
+        service.define_singleton_method(:create_status_uri) {|_src| status}
+
+        service.clip(url: 'https://mstdn.example.com/@a/1', name: " 名前\n付き ")
+
+        assert_equal('名前 付き', posted.last.last[:body][:title])
+      end
+
+      # 🔴 **タイトルが作れなければ `RequestError` で、投稿しない (#31)。** 0.7.0 までは
+      # `nil.gsub` の `NoMethodError` だった。⚠ 投稿でない URL（Pleroma の `/objects/…`）も同じ。
+      def test_clip_without_any_title_is_a_request_error
+        [{}, {url: nil}, {url: 'https://pleroma.example.com/objects/1'}, {name: ' '}].each do |body|
+          service, posted = clip_service
+
+          assert_raises(Ginseng::RequestError, body.inspect) {service.clip(body)}
+          assert_empty(posted)
+        end
+      end
+
+      # 🔴 **userinfo を公開の投稿に載せない (#31)。** `url` と本文の `via:` に出ていた。
+      # ⚠ 文字列で渡しても、オブジェクトで渡しても外れる。渡したオブジェクトは変えない。
+      def test_clip_strips_userinfo
+        service, posted = clip_service
+        given = OwnTootURI.parse('https://u:SECRET@mstdn.example.com/@a/1')
+        [given, 'https://u:SECRET@mstdn.example.com/@a/2'].each do |url|
+          service.define_singleton_method(:clippable?) {|_uri| true}
+          service.define_singleton_method(:clip_title) {|_name, _uri| '件名'}
+
+          service.clip(url:)
+
+          body = posted.last.last[:body]
+
+          refute_includes(body.to_s, 'SECRET')
+          assert_match(%r{\Ahttps://mstdn\.example\.com/@a/[12]\z}, body[:url])
+        end
+        assert_equal('https://u:SECRET@mstdn.example.com/@a/1', given.to_s)
+      end
+
+      # ⚠ 外すのは複製で、サブクラス（利用側の上書き）は保たれる（#27 を崩さない）。
+      def test_create_status_uri_keeps_the_class_when_stripping_userinfo
+        service = Service.new(url: "https://#{@host}/c/hoge", community: 1)
+        uri = service.send(:create_status_uri, OwnTootURI.parse('https://u:p@mstdn.example.com/@a/1'))
+
+        assert_instance_of(OwnTootURI, uri)
+        assert_nil(uri.userinfo)
+        assert_nil(uri.host_validator)
+        assert_nil(service.send(:create_status_uri, 'https://u:p@misskey.example.com/notes/9abc').userinfo)
+      end
+
       # ⚠ 利用側を模す。**自前のサブクラスで、検証の口を上書きしている。**
       class OwnTootURI < Ginseng::Fediverse::TootURI
         def host_validator
@@ -334,6 +441,24 @@ module Ginseng
           next reply.call
         end
         return service, calls
+      end
+
+      # ログイン済みで、`post` を記録する（通信しない）。
+      def clip_service
+        service = Service.new(url: "https://#{@host}/c/hoge", community: 1)
+        service.instance_variable_set(:@jwt, 'jwt')
+        posted = []
+        service.http.define_singleton_method(:post) {|*args| posted.push(args)}
+        return service, posted
+      end
+
+      def stub_status(url, subject:)
+        status = Object.new
+        status.define_singleton_method(:valid?) {true}
+        status.define_singleton_method(:public?) {true}
+        status.define_singleton_method(:subject) {subject}
+        status.define_singleton_method(:to_s) {url}
+        return status
       end
 
       def login_result(service)

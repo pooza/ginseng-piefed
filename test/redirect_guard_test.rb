@@ -117,12 +117,15 @@ module Ginseng
         assert_equal(307, error.response.code, '応答を添えること')
       end
 
-      # ⚠ `login` は失敗を `AuthError` に包む。**JWT を拾ったことにしない。**
-      def test_redirect_on_login_is_an_auth_error
+      # ⚠ `login` でも 3xx は `GatewayError`（相手が違う。資格情報の誤りではない・#40）。
+      # 0.7.0 までは `AuthError` に包んでいた。**JWT を拾ったことにしない。**
+      def test_redirect_on_login_is_a_gateway_error
         self.code = 302
         service = create
 
-        assert_raise(Ginseng::AuthError) {service.login}
+        error = assert_raise(Ginseng::GatewayError) {service.login}
+
+        assert_equal(302, error.response.code)
         assert_nil(service.instance_variable_get(:@jwt))
       end
 

@@ -28,7 +28,7 @@ module Ginseng
         # `communities` は `Authorization: Bearer` を、`login` はパスワードを本文に
         # 載せる。⚠⚠ HTTParty の既定は追従で、ホストをまたいで外すのは `basic_auth`
         # だけ — **307 / 308 は本文ごと別ホストへ POST し直す**。
-        # ⚠ 3xx は `GatewayError` になる（`login` では `AuthError`）。宛先は設定された
+        # ⚠ 3xx は `GatewayError` になる（`login` でも。#40）。宛先は設定された
         # PieFed 1 つなので、3xx が来た時点で相手が違う。
         # ⚠ `guard_redirects!` は 2.0.0 より古い core には無いので、床を gemspec に持つ。
         @http = http_class.new.guard_redirects!
@@ -78,6 +78,11 @@ module Ginseng
       # 🔴 **寿命の長いインスタンスでは、一度の失敗でずっとログインできなくなる。** いまの利用側は
       # どちらも短い（tomato-shrieker は run ごと、mulukhiya-toot-proxy はジョブ・リクエストごとに
       # 作り直す）。長く持つ利用側が出たら、覚える期間を区切る。
+      #
+      # 🔴 **失敗を何でも `AuthError`（403）に包まない (#40)。** 0.7.0 までは 503・タイムアウト・
+      # こちらの不具合（`NoMethodError`）まで 403 になり、利用側（mulukhiya-toot-proxy の
+      # `/piefed/communities`）では PieFed の障害が「権限が無い」に見え、Sentry にも届かなかった。
+      # ⚠ 包むのは、PieFed が要求を 4xx で拒んだとき（資格情報の誤り）だけ。振り分けは `login_error`。
       def login
         return if @jwt
         @login_mutex.synchronize do
@@ -85,12 +90,8 @@ module Ginseng
           raise @login_error if @login_error
           attempt_login
         end
-      rescue Ginseng::ConfigError
-        # ⚠ 設定の誤り（`api_version` の形）は認証の失敗に見せない（0.7.0 のリリース前レビュー）。
-        # 包むと 403 の `AuthError` として束ねられる。
-        raise
       rescue => e
-        raise Ginseng::AuthError, e.message, e.backtrace
+        raise login_error(e)
       end
 
       def clip(body)
@@ -103,9 +104,8 @@ module Ginseng
         # がもう 1 回走り、**判定した投稿と転載する本文が別の取得から来る**。
         uri = status_uri(body[:url])
         return nil unless clippable?(uri)
-        data = {community_id: @params[:community], title: body[:name]&.to_s}
+        data = {community_id: @params[:community], title: clip_title(body[:name], uri)}
         enrich_data(data, uri)
-        data[:title] = data[:title].gsub(/[\r\n[:blank:]]/, ' ')
         return http.post("/api/#{api_version}/post", {
           body: data,
           headers: {'Authorization' => "Bearer #{@jwt}"},
@@ -147,6 +147,21 @@ module Ginseng
 
       # ⚠ ロックの中で呼ぶ。⚠ `Thread#kill` や `Timeout` で中断された試行は `rescue` を通らないので
       # 失敗として覚えない（次の呼び出しはログインし直す）。
+      # `login` の失敗を、利用側が状態コードで見分けられる形にする (#40)。
+      #
+      # - PieFed が 4xx で拒んだ（資格情報の誤り）→ `AuthError`（403）。⚠ `source_class` に元のクラスが残る
+      # - ⚠ 408 / 429 は資格情報の誤りではない（待てば通る）ので `GatewayError` のまま
+      # - それ以外の `GatewayError`（5xx・タイムアウト・3xx・JWT の無い応答）→ そのまま（502）
+      # - ⚠ `ConfigError`（`api_version` の形。0.7.0 のリリース前レビュー）など、ほかの `Ginseng::Error` もそのまま
+      # - ⚠⚠ **こちらの不具合（`NoMethodError` など）も包まない。** 403 に化けると、誰も気づかない
+      def login_error(error)
+        return error unless error.is_a?(Ginseng::GatewayError)
+        status = error.source_status
+        return error unless (400..499).cover?(status)
+        return error if [408, 429].include?(status)
+        return Ginseng::AuthError.create(error)
+      end
+
       def attempt_login
         response = http.post("/api/#{api_version}/user/login", {
           body: {username:, password:},
@@ -159,6 +174,8 @@ module Ginseng
 
       # 🔴 **JWT が取れなければ失敗にする (#30 の 2 項目め)。** `@jwt = nil` のまま例外なしで
       # 戻ると、続く `clip` が空の Bearer で投稿に進む。
+      # ⚠ 例外は `GatewayError`（502）。200 で JWT が無いのは資格情報の誤りではなく、相手の応答が
+      # 壊れている (#40)。0.7.0 までは `AuthError`（403）だった。
       # ⚠⚠ `response['jwt']` と書かない。`HTTParty::Response#[]` は中身へ委譲するので、
       # JSON でない応答では `String#[]` になり、**本文に `jwt` の字があればそれを JWT と読む**
       # （実測: `<html>login with jwt</html>` で `"jwt"`）。
@@ -171,9 +188,9 @@ module Ginseng
         data = response.respond_to?(:parsed_response) ? response.parsed_response : response
         jwt = data['jwt'] if data.is_a?(Hash)
         return jwt if jwt.is_a?(String) && jwt.match?(JWT_PATTERN)
-        raise Ginseng::AuthError, 'login: no jwt in the response'
+        raise Ginseng::GatewayError, 'login: no jwt in the response'
       rescue JSON::ParserError
-        raise Ginseng::AuthError, 'login: unreadable response'
+        raise Ginseng::GatewayError, 'login: unreadable response'
       end
 
       # クリップしてよいか。
@@ -209,8 +226,31 @@ module Ginseng
       def enrich_data(data, uri)
         return unless uri
         data[:url] = uri.to_s
-        data[:title] ||= uri.subject.ellipsize(@config['/piefed/subject/max_length'])
         data[:body] ||= "via: #{uri}"
+      end
+
+      # 投稿のタイトル。`name` → 投稿の要約 → 投稿の URL の順に、空でない最初のものを使う (#31)。
+      #
+      # 🔴 **空のタイトルで投稿しに行かない。** 本文の無い Misskey ノート（画像だけ・純粋なリノート）は
+      # 要約が `''` になり（ginseng-fediverse 6.0.2 から）、空のタイトルで `/post` へ POST していた。
+      # 🔴 **何も無ければ `RequestError`。** `url` が無い・投稿として読めず、`name` も無いと、
+      # 0.7.0 までは `nil.gsub` の `NoMethodError` だった。⚠ 投稿でない URL（Pleroma の
+      # `/objects/…` など）を、投稿でないまま転載することはしない（`clippable?` の前提）。
+      # ⚠ 要約は `name` が無いときだけ訊く（取得済みの投稿でも、訊かずに済むなら訊かない）。
+      # ⚠ `name` は従来どおり切り詰めない。要約と URL は `/piefed/subject/max_length` で切り詰める。
+      def clip_title(name, uri)
+        title = normalize_title(name)
+        return title unless title.empty?
+        max_length = @config['/piefed/subject/max_length']
+        [-> {uri&.subject}, -> {uri&.to_s}].each do |candidate|
+          title = normalize_title(candidate.call)
+          return title.ellipsize(max_length) unless title.empty?
+        end
+        raise Ginseng::RequestError, 'clip: no title (no name and no readable status URL)'
+      end
+
+      def normalize_title(value)
+        return value.to_s.gsub(/[\r\n[:blank:]]/, ' ').strip
       end
 
       # トゥート（ノート）の URI。URL が無い・読めなければ nil。
@@ -229,11 +269,22 @@ module Ginseng
       # 🔴 その場合はサブクラスの上書きも落ちる。**渡す側は `valid?` なものを渡すこと。**
       # ⚠ 判定は `is_a?` で絞る。`valid?` を持つだけのもの（素の `Ginseng::URI`）は
       # `public?` を持たないので、通すと `clippable?` で落ちる。
+      #
+      # 🔴 **userinfo（`https://u:p@host/…`）は外す (#31)。** URL は投稿の `url` と本文の `via:` に
+      # 載って PieFed で公開される。⚠ 外すのは返す側の複製で、渡されたオブジェクトは変えない
+      # （`clone` なのでサブクラスと、その上書きは保たれる）。
       def create_status_uri(src)
-        return src if status_uri?(src) && src.valid?
+        return without_userinfo(src) if status_uri?(src) && src.valid?
         dest = Ginseng::Fediverse::TootURI.parse(src.to_s)
         dest = Ginseng::Fediverse::NoteURI.parse(dest) unless dest&.valid?
-        return dest if dest&.valid?
+        return without_userinfo(dest) if dest&.valid?
+      end
+
+      def without_userinfo(uri)
+        return uri unless uri.userinfo
+        uri = uri.clone(freeze: false)
+        uri.userinfo = nil
+        return uri
       end
 
       def status_uri?(src)
