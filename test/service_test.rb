@@ -133,32 +133,58 @@ module Ginseng
         end
       end
 
-      # 🔴 **失敗を何でも `AuthError`（403）に包まない (#40)。** 包むのは PieFed が 4xx で拒んだ
-      # ときだけ。⚠ 期待値は literal（どの状態がどちらへ行くか）。
+      # 🔴 **失敗を何でも `AuthError`（403）に包まない (#40)。** 包むのは PieFed が資格情報を
+      # 拒んだ状態（400 / 401 / 403 / 422）だけ。⚠ 期待値は literal（どの状態がどちらへ行くか）。
+      # ⚠ 404 / 425 も包まない（0.8.0 のリリース前レビュー。口が無い・core が再送する一時的な失敗）。
       def test_login_errors_keep_their_kind
         {
-          'Bad response 400' => Ginseng::AuthError,
-          'Bad response 401' => Ginseng::AuthError,
-          'Bad response 403' => Ginseng::AuthError,
-          'Bad response 404' => Ginseng::AuthError,
-          'Bad response 408' => Ginseng::GatewayError,
-          'Bad response 429' => Ginseng::GatewayError,
-          'Bad response 302' => Ginseng::GatewayError,
-          'Bad response 500' => Ginseng::GatewayError,
-          'Bad response 503' => Ginseng::GatewayError,
-          'Net::OpenTimeout' => Ginseng::GatewayError,
-        }.each do |message, expected|
-          service, = stub_login(proc {raise Ginseng::GatewayError, message})
+          400 => Ginseng::AuthError,
+          401 => Ginseng::AuthError,
+          403 => Ginseng::AuthError,
+          422 => Ginseng::AuthError,
+          302 => Ginseng::GatewayError,
+          404 => Ginseng::GatewayError,
+          408 => Ginseng::GatewayError,
+          425 => Ginseng::GatewayError,
+          429 => Ginseng::GatewayError,
+          500 => Ginseng::GatewayError,
+          503 => Ginseng::GatewayError,
+        }.each do |code, expected|
+          service, = stub_login(proc {raise gateway_error(code)})
           error = login_result(service)
 
-          assert_instance_of(expected, error, message)
-          assert_equal(message, error.message)
+          assert_instance_of(expected, error, code)
+          assert_equal("Bad response #{code}", error.message)
         end
+      end
+
+      # 🔴 **応答を持たない失敗は、message の数字で振り分けない（0.8.0 のリリース前レビュー）。**
+      # `source_status` は応答が無いと message の末尾の 3 桁を読む。
+      def test_login_errors_without_response_are_not_auth_errors
+        ['Bad response 401', 'connect(2) for "piefed.example" port 403', 'Net::OpenTimeout'].each do |message|
+          service, = stub_login(proc {raise Ginseng::GatewayError, message})
+
+          assert_instance_of(Ginseng::GatewayError, login_result(service), message)
+        end
+      end
+
+      # ⚠ 覚えた失敗を、呼び出し側の `rescue` の中で上げ直しても、無関係な例外を `cause` に付けない。
+      def test_remembered_login_error_does_not_pick_up_a_cause
+        service, = stub_login(proc {raise gateway_error(503)})
+        login_result(service)
+        error = begin
+          raise ArgumentError, 'unrelated'
+        rescue ArgumentError
+          login_result(service)
+        end
+
+        assert_instance_of(Ginseng::GatewayError, error)
+        assert_nil(error.cause)
       end
 
       # ⚠ 包んだときは元のクラスが `source_class` に残る（ログで辿れる）。
       def test_rejected_login_keeps_the_source_class
-        service, = stub_login(proc {raise Ginseng::GatewayError, 'Bad response 401'})
+        service, = stub_login(proc {raise gateway_error(401)})
         error = login_result(service)
 
         assert_instance_of(Ginseng::AuthError, error)
@@ -222,6 +248,8 @@ module Ginseng
 
         assert_instance_of(Ginseng::GatewayError, error)
         refute_includes(error.message, 'JWT-SECRET')
+        # ⚠⚠ `cause` にも載せない（`JSON::ParserError` の message は入力を含む）。
+        assert_nil(error.cause)
       end
 
       # ⚠⚠ **中断された試行は失敗として覚えない。** 中断（`Exception` 系）は `rescue` を通らない。
@@ -315,6 +343,26 @@ module Ginseng
         end
       end
 
+      # ⚠ 要約と URL は `/piefed/subject/max_length`（50）で切り詰める（50 字＋`…`）。`name` は切り詰めない（従来どおり）。
+      def test_clip_title_truncation
+        long_subject = 'あ' * 60
+        long_url = "https://misskey.example.com/notes/#{'9' * 60}"
+        long_name = 'い' * 60
+        [
+          [{subject: long_subject}, {}, "#{'あ' * 50}…"],
+          [{subject: ''}, {}, "#{long_url[0, 50]}…"],
+          [{subject: long_subject}, {name: long_name}, long_name],
+        ].each do |status_args, body, expected|
+          service, posted = clip_service
+          status = stub_status(long_url, **status_args)
+          service.define_singleton_method(:create_status_uri) {|_src| status}
+
+          service.clip(url: long_url, **body)
+
+          assert_equal(expected, posted.last.last[:body][:title])
+        end
+      end
+
       # ⚠ `name` があれば要約を訊かない（従来どおり）。前後の空白は落とす。
       def test_clip_prefers_name
         service, posted = clip_service
@@ -365,6 +413,16 @@ module Ginseng
         assert_instance_of(OwnTootURI, uri)
         assert_nil(uri.userinfo)
         assert_nil(uri.host_validator)
+
+        # ⚠ 特異メソッドの上書きと ivar も持ち越す（`dup` では落ちる）。
+        given = Ginseng::Fediverse::TootURI.parse('https://u:p@mstdn.example.com/@a/1')
+        given.define_singleton_method(:host_validator) {nil}
+        given.instance_variable_set(:@memo, :kept)
+        uri = service.send(:create_status_uri, given)
+
+        assert_nil(uri.userinfo)
+        assert_nil(uri.host_validator)
+        assert_equal(:kept, uri.instance_variable_get(:@memo))
         assert_nil(service.send(:create_status_uri, 'https://u:p@misskey.example.com/notes/9abc').userinfo)
       end
 
@@ -441,6 +499,13 @@ module Ginseng
           next reply.call
         end
         return service, calls
+      end
+
+      # 応答つきの `GatewayError`（core の `bad_response!` と同じく `response` を持つ）。
+      def gateway_error(code)
+        error = Ginseng::GatewayError.new("Bad response #{code}")
+        error.response = Struct.new(:code, :body).new(code, '')
+        return error
       end
 
       # ログイン済みで、`post` を記録する（通信しない）。
