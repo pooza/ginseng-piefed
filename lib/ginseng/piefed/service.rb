@@ -11,6 +11,11 @@ module Ginseng
       # `login` で PieFed が資格情報を拒んだとみなす状態 (#40)。⚠ 許す側を並べる（`login_error`）。
       CREDENTIAL_STATUSES = [400, 401, 403, 422].freeze
 
+      # Misskey が、匿名には見せられないノート・無いノートに返すコード (#30)。状態はどれも 400。
+      HIDDEN_NOTE_CODES = [
+        'NO_SUCH_NOTE', 'CONTENT_RESTRICTED_BY_USER', 'CONTENT_RESTRICTED_BY_SERVER'
+      ].freeze
+
       def initialize(params = {})
         @params = params.deep_symbolize_keys
         @logger = logger_class.new
@@ -214,9 +219,8 @@ module Ginseng
       # Sentry `MULUKHIYA-TOOT-PROXY-17`）。
       # ⚠ 弾いたことは warn で残す（黙って消すと、クリップされない理由が誰にも分からない）。
       #
-      # 🔴 **ここで弾けるのは、取得できた投稿だけ**（Mastodon の unlisted、Misskey の
-      # home / followers / specified）。Mastodon の private / direct は匿名の取得が
-      # 404 になるので、ここへ届く前に `GatewayError` が上がる（#21）。
+      # ⚠ **公開だと確認できない投稿も、同じく false (#30)。** Mastodon の private / direct は匿名の
+      # 取得が 404 になる（消えた投稿・無い投稿と見分けられない）。→ `unconfirmed?`
       # 🔴 **連合なし（Misskey の `localOnly` / glitch-soc の `local_only`）を弾くかは、
       # 利用側が刺している `ginseng-fediverse` の版で決まる (#20)。** 弾くのは 4.0.0 以降と
       # 2.0.5 以降の 2.0.x で、**3.0.0〜3.1.4 と 2.0.4 以前では公開として通る**。
@@ -228,8 +232,30 @@ module Ginseng
       def clippable?(uri)
         return true unless uri
         return true if uri.public?
-        @logger.warn(clipper: self.class.to_s, method: :clip, message: 'not public', url: uri.to_s)
+        warn_skipped('not public', uri)
         return false
+      rescue Ginseng::GatewayError => e
+        raise unless unconfirmed?(e)
+        warn_skipped('not found or not public', uri)
+        return false
+      end
+
+      def warn_skipped(message, uri)
+        @logger.warn(clipper: self.class.to_s, method: :clip, message:, url: uri.to_s)
+      end
+
+      # 投稿の取得の失敗が「匿名には見せられない・無い」という答えか (#30)。
+      #
+      # ⚠ **許す側を並べる。** 5xx・429・タイムアウトなど、やり直せば通りうる失敗と、`HIDDEN_NOTE_CODES`
+      # でない 400（こちらの要求の誤り）は、例外のまま上げて利用側に再試行・通知させる。
+      # ⚠ 応答を持つものだけ見る（`login_error` と同じ理由）。
+      def unconfirmed?(error)
+        return false unless error.response
+        return true if error.source_status == 404
+        return false unless error.source_status == 400
+        body = error.source_body
+        detail = body['error'] if body.is_a?(Hash)
+        return detail.is_a?(Hash) && HIDDEN_NOTE_CODES.include?(detail['code'])
       end
 
       def enrich_data(data, uri)
