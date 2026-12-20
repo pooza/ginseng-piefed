@@ -405,6 +405,36 @@ module Ginseng
         assert_equal('https://u:SECRET@mstdn.example.com/@a/1', given.to_s)
       end
 
+      # 🔴 **クエリとフラグメントも公開の投稿に載せない (#54)。** タイトルを URL で補うときも同じ。
+      # ⚠ 片方だけ付いた形も見る。渡したオブジェクトは変えない。
+      def test_clip_strips_query_and_fragment
+        service, posted = clip_service
+        service.define_singleton_method(:clippable?) {|_uri| true}
+        suffixes = ['?token=SECRET', '#SECRET', '?token=SECRET#SECRET']
+        {
+          'https://mstdn.example.com/@a/1' => OwnTootURI,
+          'https://misskey.example.com/notes/9abc' => OwnNoteURI,
+        }.each do |url, klass|
+          suffixes.each do |suffix|
+            given = klass.parse("#{url}#{suffix}")
+            given.define_singleton_method(:subject) {''}
+
+            service.clip(url: given)
+
+            body = posted.last.last[:body]
+
+            assert_equal(url, body[:url])
+            assert_equal("via: #{url}", body[:body])
+            refute_includes(body[:title], 'SECRET')
+            assert_equal("#{url}#{suffix}", given.to_s)
+
+            service.clip(url: given.to_s, name: '件名')
+
+            assert_equal(url, posted.last.last[:body][:url])
+          end
+        end
+      end
+
       # ⚠ 外すのは複製で、サブクラス（利用側の上書き）は保たれる（#27 を崩さない）。
       def test_create_status_uri_keeps_the_class_when_stripping_userinfo
         service = Service.new(url: "https://#{@host}/c/hoge", community: 1)
