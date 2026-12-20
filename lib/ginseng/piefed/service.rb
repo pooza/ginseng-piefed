@@ -12,8 +12,12 @@ module Ginseng
       CREDENTIAL_STATUSES = [400, 401, 403, 422].freeze
 
       # Misskey が、匿名には見せられないノート・無いノートに返すコード (#30)。状態はどれも 400。
+      # ⚠ `SIGNIN_REQUIRED` は古い版のもの。2025-09 に `CONTENT_RESTRICTED_BY_*` の 2 つへ分かれた。
       HIDDEN_NOTE_CODES = [
-        'NO_SUCH_NOTE', 'CONTENT_RESTRICTED_BY_USER', 'CONTENT_RESTRICTED_BY_SERVER'
+        'NO_SUCH_NOTE',
+        'CONTENT_RESTRICTED_BY_USER',
+        'CONTENT_RESTRICTED_BY_SERVER',
+        'SIGNIN_REQUIRED',
       ].freeze
 
       def initialize(params = {})
@@ -248,6 +252,7 @@ module Ginseng
       #
       # ⚠ **許す側を並べる。** 5xx・429・タイムアウトなど、やり直せば通りうる失敗と、`HIDDEN_NOTE_CODES`
       # でない 400（こちらの要求の誤り）は、例外のまま上げて利用側に再試行・通知させる。
+      # ⚠ 404 は、相手の実装も本文も問わない（URL の誤りや、API の口が無いサーバーも入る）。
       # ⚠ 応答を持つものだけ見る（`login_error` と同じ理由）。
       def unconfirmed?(error)
         return false unless error.response

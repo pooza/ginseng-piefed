@@ -35,20 +35,23 @@ module Ginseng
       end
 
       def test_hidden_note_is_skipped
-        ['NO_SUCH_NOTE', 'CONTENT_RESTRICTED_BY_USER', 'CONTENT_RESTRICTED_BY_SERVER'].each do |code|
+        codes = ['NO_SUCH_NOTE', 'CONTENT_RESTRICTED_BY_USER', 'CONTENT_RESTRICTED_BY_SERVER', 'SIGNIN_REQUIRED']
+        codes.each do |code|
           stub_note(400, {error: {message: 'hidden', code:, kind: 'client'}})
 
           assert_skipped(note, code)
         end
       end
 
-      # 🔴 **やり直せば通りうる失敗・こちらの誤りは、黙って飛ばさない。** 401 / 403 は、サーバーが匿名の
+      # ⚠ **やり直せば通りうる失敗・こちらの誤りは、黙って飛ばさない。** 401 / 403 は、サーバーが匿名の
       # 取得そのものを断っている形（設定の問題）なので、これも例外のまま。
       def test_other_failures_are_raised
-        [400, 401, 403, 410, 422].each do |status|
+        [302, 400, 401, 403, 408, 410, 422, 425, 429, 500, 503].each do |status|
           stub_toot(status, {error: 'failed'})
 
-          assert_raised(toot, status)
+          error = assert_raised(toot, status)
+
+          assert_equal(status, error.response&.code, '応答を持ったまま上がる')
         end
         [{error: {code: 'INVALID_PARAM'}}, {error: 'NO_SUCH_NOTE'}, ['NO_SUCH_NOTE'], 'NO_SUCH_NOTE'].each do |body|
           stub_note(400, body)
@@ -58,6 +61,12 @@ module Ginseng
         stub_note(403, {error: {code: 'NO_SUCH_NOTE'}})
 
         assert_raised(note, 'コードが合っても状態が違う')
+      end
+
+      def test_timeout_is_raised
+        stub_request(:get, 'https://mstdn.example.com/api/v1/statuses/1').to_timeout
+
+        assert_raised(toot)
       end
 
       # ⚠ 応答を持たない失敗は、文言の末尾が 404 でも飛ばさない（`source_status` は文言も読む）。
@@ -77,35 +86,60 @@ module Ginseng
         assert_empty(@warned)
       end
 
+      # 🔴 **PieFed 側の 404 は飛ばさない。** 投稿の失敗が黙って消える。
+      def test_not_found_from_piefed_is_raised
+        stub_toot(200, {id: '1', visibility: 'public', content: '本文'})
+        stub_request(:post, %r{\Ahttps://piefed\.example\.com/}).to_return(status: 404, body: '{}')
+
+        assert_raise(Ginseng::GatewayError, '投稿') {@service.clip(url: toot)}
+
+        @service.instance_variable_set(:@jwt, nil)
+
+        assert_raise(Ginseng::GatewayError, 'ログイン') {@service.clip(url: toot)}
+        assert_empty(@warned)
+      end
+
+      # ⚠ 取得できて非公開と分かった投稿は、確認できない投稿と文言を分ける。
+      def test_unlisted_toot_is_skipped
+        stub_toot(200, {id: '1', visibility: 'unlisted', content: '本文'})
+
+        assert_skipped(toot, nil, message: 'not public')
+      end
+
       private
 
-      def assert_skipped(uri, label = nil)
+      def assert_skipped(uri, label = nil, message: 'not found or not public')
         @warned.clear
 
         assert_nil(@service.clip(url: uri), label)
         assert_not_requested(@posted)
-        assert_equal(['not found or not public'], @warned.map {|v| v[:message]}, label)
-        assert_equal(uri.to_s, @warned.first[:url])
+        expected = {clipper: 'Ginseng::Piefed::Service', method: :clip, message:, url: uri.to_s}
+
+        assert_equal([expected], @warned, label)
       end
 
       def assert_raised(uri, label = nil)
         @warned.clear
 
-        assert_raise(Ginseng::GatewayError, label.to_s) {@service.clip(url: uri)}
+        error = assert_raise(Ginseng::GatewayError, label.to_s) {@service.clip(url: uri)}
+
         assert_not_requested(@posted)
         assert_empty(@warned, label.to_s)
+        return error
       end
 
-      # ⚠ 検証は DNS を引くので外す。
       def toot
-        uri = Ginseng::Fediverse::TootURI.parse(TOOT)
-        uri.define_singleton_method(:host_validator) {nil}
-        return uri
+        return offline(Ginseng::Fediverse::TootURI.parse(TOOT))
       end
 
       def note
-        uri = Ginseng::Fediverse::NoteURI.parse(NOTE)
+        return offline(Ginseng::Fediverse::NoteURI.parse(NOTE))
+      end
+
+      # ⚠ ホストの検証は DNS を引くので外す。再送は待ち時間が長いので 1 回で諦めさせる。
+      def offline(uri)
         uri.define_singleton_method(:host_validator) {nil}
+        uri.service.http.retry_limit = 1
         return uri
       end
 
@@ -118,8 +152,8 @@ module Ginseng
       end
 
       def stub_json(method, url, status, body)
-        return stub_request(method, url)
-            .to_return(status:, body: body.to_json, headers: {'Content-Type' => 'application/json'})
+        headers = {'Content-Type' => 'application/json'}
+        return stub_request(method, url).to_return(status:, body: body.to_json, headers:)
       end
     end
   end
