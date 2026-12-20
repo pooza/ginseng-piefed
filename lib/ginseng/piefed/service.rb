@@ -279,21 +279,25 @@ module Ginseng
       # ⚠ 判定は `is_a?` で絞る。`valid?` を持つだけのもの（素の `Ginseng::URI`）は
       # `public?` を持たないので、通すと `clippable?` で落ちる。
       #
-      # 🔴 **userinfo（`https://u:p@host/…`）は外す (#31)。** URL は投稿の `url` と本文の `via:` に
-      # 載って PieFed で公開される。⚠ 外すのは返す側の複製で、渡されたオブジェクトは変えない
+      # 🔴 **userinfo（`https://u:p@host/…`）(#31) と、クエリ・フラグメント (#54) は外す。** URL は
+      # 投稿の `url` と本文の `via:`（タイトルを URL で補うときはタイトルにも）に載って PieFed で公開される。
+      # 投稿の ID はパスだけから取り出す（`TootURI#toot_id` / `NoteURI#note_id`）ので、落としても
+      # 指す投稿は変わらない。⚠ 外すのは返す側の複製で、渡されたオブジェクトは変えない
       # ⚠ `dup` ではなく `clone`。クラスはどちらでも保たれるが、`dup`（Addressable は作り直す）は
       # ivar（取得済みの投稿のメモ）と特異メソッドの上書きを落とす。
       def create_status_uri(src)
-        return without_userinfo(src) if status_uri?(src) && src.valid?
+        return public_uri(src) if status_uri?(src) && src.valid?
         dest = Ginseng::Fediverse::TootURI.parse(src.to_s)
         dest = Ginseng::Fediverse::NoteURI.parse(dest) unless dest&.valid?
-        return without_userinfo(dest) if dest&.valid?
+        return public_uri(dest) if dest&.valid?
       end
 
-      def without_userinfo(uri)
-        return uri unless uri.userinfo
+      def public_uri(uri)
+        return uri unless uri.userinfo || uri.query || uri.fragment
         uri = uri.clone(freeze: false)
         uri.userinfo = nil
+        uri.query = nil
+        uri.fragment = nil
         return uri
       end
 
